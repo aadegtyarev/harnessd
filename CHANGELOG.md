@@ -4,6 +4,12 @@ All notable changes to harnessd are recorded here. Every behavior-changing pull 
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-12
+
+### Fixed
+
+- A failed Telegram event delivery no longer leaves the chat's event channel disabled until the operator resets it by hand. The channel recovers on its own (probe notice after 5 s, backoff to 60 s, and immediately when the operator sends a message), reports how many messages were skipped, and journals `telegram_channel_failed` / `telegram_channel_recovered`. The manual `Включить канал для новых событий` button remains.
+
 ## [0.7.2] - 2026-12-12
 
 ### Fixed

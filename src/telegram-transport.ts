@@ -135,6 +135,8 @@ const TELEGRAM_LIMIT = 4096;
 const ACTIVITY_INPUT_HISTORY_LIMIT = 32;
 const ACTIVITY_OVERFLOW_INPUT_LIMIT = 128;
 const SEND_TIMEOUT_MS = 5000;
+const CHANNEL_RECOVERY_BASE_MS = 5000;
+const CHANNEL_RECOVERY_MAX_MS = 60_000;
 const INITIALIZATION_TIMEOUT_MS = 30_000;
 const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
 const FILE_SEND_TIMEOUT_MS = 120_000;
@@ -436,6 +438,11 @@ type ChatQueue = {
 	draining?: Promise<void>;
 	drainTimer?: NodeJS.Timeout;
 	failed: boolean;
+	/** Messages lost since the channel failed; reported once on recovery. */
+	dropped: number;
+	recoveryAttempts: number;
+	recoveryTimer?: NodeJS.Timeout;
+	recovering?: Promise<boolean>;
 	readonly overflowNotices: Set<string>;
 	readonly idleWaiters: (() => void)[];
 };
@@ -1996,6 +2003,7 @@ export class TelegramTransportAdapter
 		this.activeTypingSessions.clear();
 		for (const queue of this.queues.values()) {
 			if (queue.drainTimer) clearTimeout(queue.drainTimer);
+			if (queue.recoveryTimer) clearTimeout(queue.recoveryTimer);
 			queue.messages.length = 0;
 			queue.pendingCharacters = 0;
 			queue.overflowNotices.clear();
@@ -2552,7 +2560,7 @@ export class TelegramTransportAdapter
 					cancelTrace,
 				);
 			} else {
-				if (this.eventChannelDisabled(chatId))
+				if (await this.channelDown(chatId))
 					return this.sendDirect(
 						chatId,
 						"Канал событий отключён: новые сообщения не отправлены. Откройте /menu и включите канал для новых событий.",
@@ -3188,7 +3196,7 @@ export class TelegramTransportAdapter
 		const sender = ctx.from?.id;
 		const message = ctx.message;
 		if (chatId === undefined || sender === undefined || !message) return;
-		if (this.eventChannelDisabled(chatId))
+		if (await this.channelDown(chatId))
 			return this.sendDirect(
 				chatId,
 				"Канал событий отключён: вложение не отправлено. Откройте /menu и включите канал для новых событий.",
@@ -3387,7 +3395,7 @@ export class TelegramTransportAdapter
 					);
 					return;
 				}
-				if (this.eventChannelDisabled(chatId)) {
+				if (await this.channelDown(chatId)) {
 					submissionPending = false;
 					this.finishActivitySubmission(activity);
 					await this.sendDirect(
@@ -5025,7 +5033,7 @@ export class TelegramTransportAdapter
 				);
 				return undefined;
 			}
-			if (this.eventChannelDisabled(chatId)) {
+			if (await this.channelDown(chatId)) {
 				await this.sendDirect(
 					chatId,
 					"Канал событий отключён: новое сообщение не отправлено. Откройте /menu и включите канал для новых событий.",
@@ -5951,7 +5959,11 @@ export class TelegramTransportAdapter
 		if (data === "events:enable") {
 			const queue = this.queues.get(chatId);
 			if (queue) {
+				if (queue.recoveryTimer) clearTimeout(queue.recoveryTimer);
+				queue.recoveryTimer = undefined;
 				queue.failed = false;
+				queue.dropped = 0;
+				queue.recoveryAttempts = 0;
 				queue.messages.length = 0;
 				queue.pendingCharacters = 0;
 				queue.overflowNotices.clear();
@@ -9692,6 +9704,76 @@ export class TelegramTransportAdapter
 		return recipients;
 	}
 
+	/** The chat queue gave up on a delivery: drop what is queued, then try to come back on its own. */
+	private markChannelFailed(
+		chatId: number,
+		queue: ChatQueue,
+		reason: string,
+	): void {
+		const wasFailed = queue.failed;
+		queue.failed = true;
+		queue.dropped += queue.messages.length;
+		queue.messages.length = 0;
+		queue.pendingCharacters = 0;
+		queue.overflowNotices.clear();
+		if (!wasFailed)
+			console.error(
+				`harnessd: telegram_channel_failed ${JSON.stringify({ reason, dropped: queue.dropped })}`,
+			);
+		this.scheduleChannelRecovery(chatId, queue);
+	}
+
+	private scheduleChannelRecovery(chatId: number, queue: ChatQueue): void {
+		if (this.stopping || queue.recoveryTimer || queue.recovering) return;
+		const delay = Math.min(
+			CHANNEL_RECOVERY_BASE_MS * 2 ** queue.recoveryAttempts,
+			CHANNEL_RECOVERY_MAX_MS,
+		);
+		queue.recoveryTimer = setTimeout(() => {
+			queue.recoveryTimer = undefined;
+			void this.recoverChannel(chatId, queue);
+		}, delay);
+	}
+
+	/** One notice is the probe: if Telegram accepts it, the channel is back for new events. */
+	private recoverChannel(chatId: number, queue: ChatQueue): Promise<boolean> {
+		if (!queue.failed) return Promise.resolve(true);
+		if (this.stopping) return Promise.resolve(false);
+		if (queue.recovering) return queue.recovering;
+		if (queue.recoveryTimer) clearTimeout(queue.recoveryTimer);
+		queue.recoveryTimer = undefined;
+		const dropped = queue.dropped;
+		const attempt = (async () => {
+			const delivered = await this.sendWithDeadline(
+				chatId,
+				`Канал событий восстановлен после сбоя доставки. Пропущено сообщений: ${dropped}; старые события не отправляются.`,
+			);
+			if (delivered) {
+				queue.failed = false;
+				queue.dropped = 0;
+				queue.recoveryAttempts = 0;
+				console.error(
+					`harnessd: telegram_channel_recovered ${JSON.stringify({ dropped })}`,
+				);
+				return true;
+			}
+			queue.recoveryAttempts += 1;
+			return false;
+		})().finally(() => {
+			queue.recovering = undefined;
+			if (queue.failed) this.scheduleChannelRecovery(chatId, queue);
+		});
+		queue.recovering = attempt;
+		return attempt;
+	}
+
+	/** True when the event channel is down and could not be brought back right now. */
+	private async channelDown(chatId: number): Promise<boolean> {
+		const queue = this.queues.get(chatId);
+		if (!queue?.failed) return false;
+		return !(await this.recoverChannel(chatId, queue));
+	}
+
 	private eventChannelDisabled(chatId: number): boolean {
 		return this.queues.get(chatId)?.failed ?? false;
 	}
@@ -9838,11 +9920,14 @@ export class TelegramTransportAdapter
 				messages: [],
 				pendingCharacters: 0,
 				failed: false,
+				dropped: 0,
+				recoveryAttempts: 0,
 				overflowNotices: new Set(),
 				idleWaiters: [],
 			};
 			this.queues.set(chatId, queue);
 		}
+		if (queue.failed) queue.dropped += 1;
 		if (queue.failed || this.stopping) return;
 		const parts = output
 			? splitAssistantHtml(text, this.eventFooter(sessionId), sessionId)
@@ -9978,10 +10063,7 @@ export class TelegramTransportAdapter
 				this.scheduleDrain(chatId, queue);
 			};
 			void draining.then(finish, () => {
-				queue.failed = true;
-				queue.messages.length = 0;
-				queue.pendingCharacters = 0;
-				queue.overflowNotices.clear();
+				this.markChannelFailed(chatId, queue, "drain_error");
 				finish();
 			});
 		}, OUTPUT_COALESCE_MS);
@@ -10052,12 +10134,8 @@ export class TelegramTransportAdapter
 						},
 				true,
 			);
-			if (!delivered && !this.stopping) {
-				queue.failed = true;
-				queue.messages.length = 0;
-				queue.pendingCharacters = 0;
-				queue.overflowNotices.clear();
-			}
+			if (!delivered && !this.stopping)
+				this.markChannelFailed(chatId, queue, "delivery_failed");
 		}
 	}
 
