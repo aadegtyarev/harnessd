@@ -9009,6 +9009,7 @@ describe("Telegram transport", () => {
 		const queue = queues.get(42);
 		if (!queue) throw new Error("missing event queue");
 		queue.failed = true;
+		bot.api.sendMessage.mockRejectedValue(new Error("telegram down"));
 		release();
 		await Promise.all([held, submission]);
 		expect(requests.filter(({ kind }) => kind === "submit")).toHaveLength(0);
@@ -13746,35 +13747,63 @@ describe("Telegram transport", () => {
 		await adapter.stop();
 	});
 
-	it("blocks new submissions after event-channel failure and resets only future events", async () => {
+	it("recovers the event channel by itself after a delivery failure and reports what was skipped", async () => {
 		const bot = new MockBot();
 		const { adapter, requests, emit } = await startAdapter(bot, await temp());
+		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		type Q = { failed: boolean; dropped: number; recoveryTimer?: unknown };
+		const queue = () =>
+			(adapter as unknown as { queues: Map<number, Q> }).queues.get(42);
 		await bot.update(42, "/use sid");
 		bot.api.sendMessage.mockRejectedValueOnce(new Error("network unavailable"));
 		emit(harnessEvent("sid", "status", "custom event"));
+		await vi.waitFor(() => expect(queue()?.failed).toBe(true));
+		expect(queue()?.recoveryTimer).toBeDefined();
+		expect(queue()?.dropped).toBe(1);
+		emit(harnessEvent("sid", "status", "lost while down"));
+		expect(queue()?.dropped).toBeGreaterThan(0);
+		await bot.update(42, "message after the failure");
 		await vi.waitFor(() =>
-			expect(
-				(
-					adapter as unknown as { queues: Map<number, { failed: boolean }> }
-				).queues.get(42)?.failed,
-			).toBe(true),
+			expect(requests.filter((r) => r.kind === "submit")).toMatchObject([
+				{ sessionId: "sid", text: "message after the failure" },
+			]),
 		);
-		const submissionsBefore = requests.filter(
-			(request) => request.kind === "submit",
-		).length;
-		await bot.update(42, "must not submit");
+		expect(queue()?.failed).toBe(false);
 		expect(
-			requests.filter((request) => request.kind === "submit"),
-		).toHaveLength(submissionsBefore);
+			bot.sent.some(({ text }) => text.includes("Канал событий восстановлен")),
+		).toBe(true);
+		const lines = log.mock.calls.map(([line]) => String(line));
+		expect(lines.some((l) => l.includes("telegram_channel_failed"))).toBe(true);
+		expect(lines.some((l) => l.includes("telegram_channel_recovered"))).toBe(
+			true,
+		);
+		bot.api.sendMessage.mockClear();
+		emit(harnessEvent("sid", "status", "future event"));
+		await vi.waitFor(() => expect(bot.api.sendMessage).toHaveBeenCalled());
+		log.mockRestore();
+		await adapter.stop();
+	});
+
+	it("keeps refusing input while the recovery probe fails and still allows manual enable", async () => {
+		const bot = new MockBot();
+		const { adapter, requests, emit } = await startAdapter(bot, await temp());
+		type Q = { failed: boolean; recoveryAttempts: number };
+		const queue = () =>
+			(adapter as unknown as { queues: Map<number, Q> }).queues.get(42);
+		await bot.update(42, "/use sid");
+		bot.api.sendMessage.mockRejectedValueOnce(new Error("network unavailable"));
+		emit(harnessEvent("sid", "status", "custom event"));
+		await vi.waitFor(() => expect(queue()?.failed).toBe(true));
+		bot.api.sendMessage.mockRejectedValueOnce(new Error("still down"));
+		await bot.update(42, "must not submit");
+		expect(requests.filter((r) => r.kind === "submit")).toHaveLength(0);
+		expect(queue()?.failed).toBe(true);
+		expect(queue()?.recoveryAttempts).toBe(1);
 		await bot.update(42, "/menu");
 		const reset = callbackData(bot.sendOptions.at(-1), "events:enable");
 		expect(reset).toBe("events:enable");
 		await bot.callback(42, reset);
-		expect(
-			(
-				adapter as unknown as { queues: Map<number, { failed: boolean }> }
-			).queues.get(42)?.failed,
-		).toBe(false);
+		expect(queue()?.failed).toBe(false);
 		bot.api.sendMessage.mockClear();
 		emit(harnessEvent("sid", "status", "future event"));
 		await vi.waitFor(() => expect(bot.api.sendMessage).toHaveBeenCalled());
