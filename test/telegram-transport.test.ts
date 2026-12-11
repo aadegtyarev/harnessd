@@ -8224,24 +8224,32 @@ describe("Telegram transport", () => {
 
 		const restartedBot = new MockBot();
 		const restarted = await startAdapter(restartedBot, stateDirectory);
-		await restartedBot.update(42, "spoofed text", {
+		await restartedBot.update(42, "reply to own message", {
 			replyToMessageId: output?.message_id,
 			replyToMessageText: output?.text,
 			replySenderIsBot: false,
 		});
-		expect(restarted.requests.some(({ kind }) => kind === "submit")).toBe(
-			false,
+		await vi.waitFor(() =>
+			expect(
+				restarted.requests.filter(({ kind }) => kind === "submit"),
+			).toMatchObject([{ sessionId: "sid", text: "reply to own message" }]),
 		);
-		expect(restartedBot.sent.at(-1)?.text).toContain(
+		expect(restartedBot.sent.at(-1)?.text).not.toContain(
 			"Источник ответа неизвестен",
 		);
+		const submitsBeforeSpoof = restarted.requests.filter(
+			({ kind }) => kind === "submit",
+		).length;
 		await restartedBot.update(42, "spoofed bot text", {
 			replyToMessageId: output?.message_id,
 			replyToMessageText: output?.text,
 			replySenderId: 998,
 		});
-		expect(restarted.requests.some(({ kind }) => kind === "submit")).toBe(
-			false,
+		expect(
+			restarted.requests.filter(({ kind }) => kind === "submit"),
+		).toHaveLength(submitsBeforeSpoof);
+		expect(restartedBot.sent.at(-1)?.text).toContain(
+			"Источник ответа неизвестен",
 		);
 		await restartedBot.update(42, "text after restart", {
 			replyToMessageId: output?.message_id,
@@ -8255,6 +8263,7 @@ describe("Telegram transport", () => {
 		expect(
 			restarted.requests.filter(({ kind }) => kind === "submit"),
 		).toMatchObject([
+			{ sessionId: "sid", text: "reply to own message" },
 			{ sessionId: "sid", text: "text after restart" },
 			{ sessionId: "sid", text: expect.stringContaining("inbox") },
 		]);
