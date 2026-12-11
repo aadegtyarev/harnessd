@@ -686,6 +686,16 @@ function telegramFileDownloadUrl(token: string, filePath: string): URL {
 	);
 }
 
+/** A reply to the operator's own earlier message carries no routing intent: it is not a bot lookalike. */
+function isReplyToOwnMessage(
+	reply:
+		| { readonly from?: { readonly id: number; readonly is_bot?: boolean } }
+		| undefined,
+	sender: number,
+): boolean {
+	return reply?.from?.id === sender && reply.from.is_bot !== true;
+}
+
 function largestPhoto(
 	photos: readonly TelegramPhotoSize[] | undefined,
 ): TelegramPhotoSize | undefined {
@@ -2551,7 +2561,12 @@ export class TelegramTransportAdapter
 					routedSessionId ?? sourceSession ?? this.selected.get(chatId);
 				if (!sessionId)
 					return this.sendDirect(chatId, NO_SESSION_SELECTED_MESSAGE);
-				if (replyTo !== undefined && !sourceSession && !routedSessionId)
+				if (
+					replyTo !== undefined &&
+					!sourceSession &&
+					!routedSessionId &&
+					!isReplyToOwnMessage(ctx.message?.reply_to_message, sender)
+				)
 					return this.offerReplyRoutes(
 						chatId,
 						sender,
@@ -3211,7 +3226,8 @@ export class TelegramTransportAdapter
 			replyTo !== undefined &&
 			!knownReplyRoute &&
 			!footerSession &&
-			!routedSessionId
+			!routedSessionId &&
+			!isReplyToOwnMessage(message.reply_to_message, sender)
 		)
 			return this.offerReplyRoutes(
 				chatId,

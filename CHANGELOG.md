@@ -4,6 +4,12 @@ All notable changes to harnessd are recorded here. Every behavior-changing pull 
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-12
+
+### Fixed
+
+- A Telegram reply to the operator's own earlier message (text or media) is no longer treated as an unknown reply source: it goes to the selected session like a plain message, without the choice prompt. Replies to bot messages of unknown origin and lookalikes from other senders still ask.
+
 ## [0.7.1] - 2026-11-03
 
 ### Fixed
