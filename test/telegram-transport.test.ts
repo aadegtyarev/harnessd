@@ -13759,6 +13759,7 @@ describe("Telegram transport", () => {
 		emit(harnessEvent("sid", "status", "custom event"));
 		await vi.waitFor(() => expect(queue()?.failed).toBe(true));
 		expect(queue()?.recoveryTimer).toBeDefined();
+		expect(queue()?.dropped).toBe(1);
 		emit(harnessEvent("sid", "status", "lost while down"));
 		expect(queue()?.dropped).toBeGreaterThan(0);
 		await bot.update(42, "message after the failure");

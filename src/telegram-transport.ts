@@ -441,6 +441,8 @@ type ChatQueue = {
 	/** Messages lost since the channel failed; reported once on recovery. */
 	dropped: number;
 	recoveryAttempts: number;
+	/** Bumped by a manual reset so an in-flight recovery probe discards its result. */
+	generation: number;
 	recoveryTimer?: NodeJS.Timeout;
 	recovering?: Promise<boolean>;
 	readonly overflowNotices: Set<string>;
@@ -5961,6 +5963,7 @@ export class TelegramTransportAdapter
 			if (queue) {
 				if (queue.recoveryTimer) clearTimeout(queue.recoveryTimer);
 				queue.recoveryTimer = undefined;
+				queue.generation += 1;
 				queue.failed = false;
 				queue.dropped = 0;
 				queue.recoveryAttempts = 0;
@@ -9709,10 +9712,11 @@ export class TelegramTransportAdapter
 		chatId: number,
 		queue: ChatQueue,
 		reason: string,
+		lostInFlight = 0,
 	): void {
 		const wasFailed = queue.failed;
 		queue.failed = true;
-		queue.dropped += queue.messages.length;
+		queue.dropped += lostInFlight + queue.messages.length;
 		queue.messages.length = 0;
 		queue.pendingCharacters = 0;
 		queue.overflowNotices.clear();
@@ -9733,6 +9737,7 @@ export class TelegramTransportAdapter
 			queue.recoveryTimer = undefined;
 			void this.recoverChannel(chatId, queue);
 		}, delay);
+		queue.recoveryTimer.unref?.();
 	}
 
 	/** One notice is the probe: if Telegram accepts it, the channel is back for new events. */
@@ -9743,11 +9748,13 @@ export class TelegramTransportAdapter
 		if (queue.recoveryTimer) clearTimeout(queue.recoveryTimer);
 		queue.recoveryTimer = undefined;
 		const dropped = queue.dropped;
+		const generation = queue.generation;
 		const attempt = (async () => {
 			const delivered = await this.sendWithDeadline(
 				chatId,
 				`Канал событий восстановлен после сбоя доставки. Пропущено сообщений: ${dropped}; старые события не отправляются.`,
 			);
+			if (queue.generation !== generation) return !queue.failed;
 			if (delivered) {
 				queue.failed = false;
 				queue.dropped = 0;
@@ -9922,6 +9929,7 @@ export class TelegramTransportAdapter
 				failed: false,
 				dropped: 0,
 				recoveryAttempts: 0,
+				generation: 0,
 				overflowNotices: new Set(),
 				idleWaiters: [],
 			};
@@ -10135,7 +10143,7 @@ export class TelegramTransportAdapter
 				true,
 			);
 			if (!delivered && !this.stopping)
-				this.markChannelFailed(chatId, queue, "delivery_failed");
+				this.markChannelFailed(chatId, queue, "delivery_failed", 1);
 		}
 	}
 
